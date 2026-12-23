@@ -4,6 +4,8 @@ require "arrow-predicate"
 require "arrow-stats"
 
 require "./arrow/empty_batch_stream"
+require "./arrow/file/io_utils"
+require "./arrow/file/limited_batch_stream"
 require "./arrow/file/metadata"
 require "./arrow/file/read_options"
 require "./arrow/file/format"

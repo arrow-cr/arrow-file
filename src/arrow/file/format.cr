@@ -13,7 +13,44 @@ module Arrow
       end
 
       def read_all(io : IO, options : ReadOptions = ReadOptions.new) : Array(Arrow::RecordBatch)
-        open_stream(io, options).collect_batches
+        stream = open_stream(io, options)
+        begin
+          stream.collect_batches
+        ensure
+          stream.close
+        end
+      end
+
+      # Shared preflight check for `open_stream` implementations:
+      # - Records `metrics.record_files_total`
+      # - Returns `Arrow::EmptyBatchStream` (with projected schema) if cancelled
+      #   or if `limit <= 0`
+      # - Records `metrics.record_files_pruned` and returns `Arrow::EmptyBatchStream`
+      #   if any predicate is `AlwaysFalse`
+      # - Otherwise returns `nil` so the caller proceeds to open the file and call
+      #   `metrics.try(&.record_files_read)`.
+      def preflight_stream(schema : Arrow::Schema, options : ReadOptions) : Arrow::BatchStream?
+        options.metrics.try(&.record_files_total)
+        projected_schema = if proj = options.projection
+                             schema.project(proj)
+                           else
+                             schema
+                           end
+
+        if options.cancellation.try(&.cancelled?)
+          return Arrow::EmptyBatchStream.new(projected_schema)
+        end
+
+        if (lim = options.limit) && lim <= 0_i64
+          return Arrow::EmptyBatchStream.new(projected_schema)
+        end
+
+        if options.predicates.any?(&.kind.always_false?)
+          options.metrics.try(&.record_files_pruned)
+          return Arrow::EmptyBatchStream.new(projected_schema)
+        end
+
+        nil
       end
 
       abstract def write_batches(io : IO, schema : Arrow::Schema, batches : Array(Arrow::RecordBatch)) : Nil

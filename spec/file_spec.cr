@@ -71,6 +71,109 @@ private class FailingWriteFormat < InMemoryInt64Format
   end
 end
 
+private class FailingCollectStream
+  include Arrow::BatchStream
+
+  getter schema : Arrow::Schema
+  getter? closed : Bool = false
+  getter close_count : Int32 = 0
+
+  @scratch : Arrow::AlignedBuffer?
+
+  def initialize(@schema : Arrow::Schema, pool : Arrow::MemoryPool)
+    @scratch = Arrow::AlignedBuffer.allocate(256, pool: pool)
+  end
+
+  def next_batch : Arrow::RecordBatch?
+    raise IO::Error.new("stream read failed")
+  end
+
+  # Deliberately override collect_batches WITHOUT ensure close to verify
+  # Format#read_all still closes the stream on exception.
+  def collect_batches : Array(Arrow::RecordBatch)
+    next_batch
+    [] of Arrow::RecordBatch
+  end
+
+  def close : Nil
+    @close_count += 1
+    return if @closed
+    @closed = true
+    if s = @scratch
+      @scratch = nil
+      s.release
+    end
+  end
+end
+
+private class FailingStreamFormat < InMemoryInt64Format
+  getter last_stream : FailingCollectStream? = nil
+
+  def open_stream(io : IO, options : Arrow::File::ReadOptions = Arrow::File::ReadOptions.new) : Arrow::BatchStream
+    schema = Arrow::Schema.new([Arrow::Field.new("id", Arrow::DataType.int64)])
+    s = FailingCollectStream.new(schema, options.pool)
+    @last_stream = s
+    s
+  end
+end
+
+private class TrackingBatchStream
+  include Arrow::BatchStream
+
+  getter schema : Arrow::Schema
+  getter? closed : Bool = false
+  getter close_count : Int32 = 0
+  getter pulls : Int32 = 0
+
+  @batches : Array(Arrow::RecordBatch)
+  @idx : Int32 = 0
+  @on_pull : Proc(Int32, Nil)?
+
+  def initialize(@schema : Arrow::Schema, @batches : Array(Arrow::RecordBatch), @on_pull : Proc(Int32, Nil)? = nil)
+  end
+
+  def next_batch : Arrow::RecordBatch?
+    return nil if @closed
+    @pulls += 1
+    @on_pull.try(&.call(@pulls))
+    return nil if @idx >= @batches.size
+    batch = @batches[@idx]
+    @idx += 1
+    batch
+  end
+
+  def close : Nil
+    @close_count += 1
+    return if @closed
+    @closed = true
+    while @idx < @batches.size
+      @batches[@idx].release
+      @idx += 1
+    end
+  end
+end
+
+private class GenericSeekableIO < IO
+  def initialize(@inner : IO::Memory)
+  end
+
+  def read(slice : Bytes) : Int32
+    @inner.read(slice)
+  end
+
+  def write(slice : Bytes) : Nil
+    @inner.write(slice)
+  end
+
+  def pos : Int64
+    @inner.pos.to_i64
+  end
+
+  def seek(offset : Int, whence : IO::Seek = IO::Seek::Set) : Nil
+    @inner.seek(offset, whence)
+  end
+end
+
 describe Arrow::EmptyBatchStream do
   it "yields nil immediately while preserving schema" do
     schema = Arrow::Schema.new([Arrow::Field.new("x", Arrow::DataType.int32)])
@@ -157,6 +260,252 @@ describe Arrow::File::Format do
         failing.write_stream(IO::Memory.new, Arrow::SingleBatchStream.new(schema, batch))
       end
     end
+  end
+
+  it "guarantees stream.close on exception in read_all without leaking pooled buffers" do
+    with_checked_pool do |pool|
+      fmt = FailingStreamFormat.new
+      opts = Arrow::File::ReadOptions.new(pool: pool)
+      expect_raises(IO::Error, "stream read failed") do
+        fmt.read_all(IO::Memory.new, opts)
+      end
+      stream = fmt.last_stream.not_nil!
+      stream.closed?.should be_true
+      stream.close_count.should eq(1)
+    end
+  end
+
+  describe "#preflight_stream" do
+    it "records metrics, projects schema, and short-circuits cancelled, limit<=0, and always_false" do
+      fmt = InMemoryInt64Format.new
+      schema = Arrow::Schema.new([
+        Arrow::Field.new("id", Arrow::DataType.int64),
+        Arrow::Field.new("name", Arrow::DataType.utf8_view),
+      ])
+
+      # Normal path returns nil and records files_total
+      m_ok = Arrow::Stats::ReadMetrics.new
+      opts_ok = Arrow::File::ReadOptions.new(projection: [1], metrics: m_ok)
+      fmt.preflight_stream(schema, opts_ok).should be_nil
+      m_ok.files_total.should eq(1_i64)
+      m_ok.files_pruned.should eq(0_i64)
+
+      # Cancelled token returns EmptyBatchStream with projected schema
+      m_cancel = Arrow::Stats::ReadMetrics.new
+      tok = Arrow::CancellationToken.new
+      tok.cancel("done")
+      opts_cancel = Arrow::File::ReadOptions.new(projection: [1], cancellation: tok, metrics: m_cancel)
+      s_cancel = fmt.preflight_stream(schema, opts_cancel)
+      s_cancel.should be_a(Arrow::EmptyBatchStream)
+      s_cancel.not_nil!.schema.column_names.should eq(["name"])
+      s_cancel.not_nil!.next_batch.should be_nil
+      m_cancel.files_total.should eq(1_i64)
+      m_cancel.files_pruned.should eq(0_i64)
+
+      # limit <= 0 returns EmptyBatchStream with projected schema
+      {0_i64, -10_i64}.each do |lim|
+        m_lim = Arrow::Stats::ReadMetrics.new
+        opts_lim = Arrow::File::ReadOptions.new(projection: [0], limit: lim, metrics: m_lim)
+        s_lim = fmt.preflight_stream(schema, opts_lim)
+        s_lim.should be_a(Arrow::EmptyBatchStream)
+        s_lim.not_nil!.schema.column_names.should eq(["id"])
+        m_lim.files_total.should eq(1_i64)
+        m_lim.files_pruned.should eq(0_i64)
+      end
+
+      # always_false predicate records files_pruned and returns EmptyBatchStream
+      m_prune = Arrow::Stats::ReadMetrics.new
+      opts_prune = Arrow::File::ReadOptions.new(
+        projection: [1, 0],
+        predicates: [Arrow::Predicate.eq("id", 1_i64), Arrow::Predicate.always_false],
+        metrics: m_prune,
+      )
+      s_prune = fmt.preflight_stream(schema, opts_prune)
+      s_prune.should be_a(Arrow::EmptyBatchStream)
+      s_prune.not_nil!.schema.column_names.should eq(["name", "id"])
+      m_prune.files_total.should eq(1_i64)
+      m_prune.files_pruned.should eq(1_i64)
+    end
+  end
+end
+
+describe Arrow::File::LimitedBatchStream do
+  it "slices batches zero-copy to exact limit, tracks metrics, forwards close, and leaks nothing" do
+    with_checked_pool do |pool|
+      schema = Arrow::Schema.new([Arrow::Field.new("id", Arrow::DataType.int64)])
+      b1 = Arrow::RecordBatch.new(schema, [Arrow::Int64Array.from_values([1_i64, 2_i64, 3_i64], pool: pool)] of Arrow::ColumnArray)
+      b2 = Arrow::RecordBatch.new(schema, [Arrow::Int64Array.from_values([4_i64, 5_i64, 6_i64], pool: pool)] of Arrow::ColumnArray)
+      b3 = Arrow::RecordBatch.new(schema, [Arrow::Int64Array.from_values([7_i64, 8_i64], pool: pool)] of Arrow::ColumnArray)
+
+      inner = TrackingBatchStream.new(schema, [b1, b2, b3])
+      metrics = Arrow::Stats::ReadMetrics.new
+      stream = Arrow::File::LimitedBatchStream.new(inner, limit: 5_i64, metrics: metrics)
+
+      stream.schema.should eq(schema)
+      batches = stream.collect_batches
+      begin
+        batches.size.should eq(2)
+        batches[0][0].as(Arrow::Int64Array).to_a.should eq([1_i64, 2_i64, 3_i64])
+        batches[1][0].as(Arrow::Int64Array).to_a.should eq([4_i64, 5_i64])
+        metrics.rows_read.should eq(5_i64)
+        inner.closed?.should be_true
+        # Idempotent close forwarding
+        stream.close
+        inner.close_count.should eq(1)
+      ensure
+        batches.each(&.release)
+      end
+    end
+  end
+
+  it "short-circuits limit=0 without pulling from inner stream and handles huge limits safely" do
+    with_checked_pool do |pool|
+      schema = Arrow::Schema.new([Arrow::Field.new("id", Arrow::DataType.int64)])
+      b1 = Arrow::RecordBatch.new(schema, [Arrow::Int64Array.from_values([10_i64, 20_i64], pool: pool)] of Arrow::ColumnArray)
+      inner0 = TrackingBatchStream.new(schema, [b1])
+      stream0 = Arrow::File::LimitedBatchStream.new(inner0, limit: 0_i64)
+      stream0.next_batch.should be_nil
+      inner0.pulls.should eq(0)
+      inner0.closed?.should be_true
+
+      b2 = Arrow::RecordBatch.new(schema, [Arrow::Int64Array.from_values([10_i64, 20_i64], pool: pool)] of Arrow::ColumnArray)
+      inner_big = TrackingBatchStream.new(schema, [b2])
+      stream_big = Arrow::File::LimitedBatchStream.new(inner_big, limit: Int64::MAX)
+      batches = stream_big.collect_batches
+      begin
+        batches.size.should eq(1)
+        batches[0][0].as(Arrow::Int64Array).to_a.should eq([10_i64, 20_i64])
+      ensure
+        batches.each(&.release)
+      end
+    end
+  end
+
+  it "stops cooperatively on cancellation before and during pull with zero pool leaks" do
+    with_checked_pool do |pool|
+      schema = Arrow::Schema.new([Arrow::Field.new("id", Arrow::DataType.int64)])
+      b1 = Arrow::RecordBatch.new(schema, [Arrow::Int64Array.from_values([1_i64, 2_i64], pool: pool)] of Arrow::ColumnArray)
+      b2 = Arrow::RecordBatch.new(schema, [Arrow::Int64Array.from_values([3_i64, 4_i64], pool: pool)] of Arrow::ColumnArray)
+      b3 = Arrow::RecordBatch.new(schema, [Arrow::Int64Array.from_values([5_i64, 6_i64], pool: pool)] of Arrow::ColumnArray)
+
+      token = Arrow::CancellationToken.new
+      # Cancel during pull #2 (simulating cancellation mid-I/O)
+      inner = TrackingBatchStream.new(schema, [b1, b2, b3], ->(pull : Int32) {
+        token.cancel("stop") if pull == 2
+        nil
+      })
+      metrics = Arrow::Stats::ReadMetrics.new
+      stream = Arrow::File::LimitedBatchStream.new(inner, cancellation: token, metrics: metrics)
+
+      batches = stream.collect_batches
+      begin
+        batches.size.should eq(1)
+        batches[0][0].as(Arrow::Int64Array).to_a.should eq([1_i64, 2_i64])
+        metrics.rows_read.should eq(2_i64)
+        inner.closed?.should be_true
+      ensure
+        batches.each(&.release)
+      end
+    end
+  end
+end
+
+describe Arrow::File::IOUtils do
+  payload = "0123456789abcdefghijklmnopqrstuvwxyz".to_slice
+
+  it "supports io_size, zero-copy read_tail, and zero-copy read_range on IO::Memory" do
+    io = IO::Memory.new(payload, writable: false)
+    io.pos = 5
+
+    Arrow::File::IOUtils.io_size(io).should eq(payload.size.to_i64)
+    io.pos.should eq(5)
+
+    tail, tail_off, total = Arrow::File::IOUtils.read_tail(io, 10)
+    total.should eq(payload.size.to_i64)
+    tail_off.should eq((payload.size - 10).to_i64)
+    String.new(tail).should eq("qrstuvwxyz")
+    # Zero-copy slice points directly into IO::Memory backing buffer
+    tail.to_unsafe.should eq(io.to_slice.to_unsafe + tail_off.to_i32)
+    io.pos.should eq(5)
+
+    # max_bytes larger than total size returns full buffer
+    full_tail, full_off, full_total = Arrow::File::IOUtils.read_tail(io, 1024)
+    full_off.should eq(0_i64)
+    full_total.should eq(payload.size.to_i64)
+    full_tail.should eq(payload)
+
+    # max_bytes == 0 and empty IO
+    empty_tail, empty_off, empty_total = Arrow::File::IOUtils.read_tail(io, 0)
+    empty_tail.should be_empty
+    empty_off.should eq(payload.size.to_i64)
+    empty_total.should eq(payload.size.to_i64)
+
+    zero_io = IO::Memory.new
+    z_tail, z_off, z_total = Arrow::File::IOUtils.read_tail(zero_io, 16)
+    z_tail.should be_empty
+    z_off.should eq(0_i64)
+    z_total.should eq(0_i64)
+
+    # Zero-copy read_range
+    rng = Arrow::File::IOUtils.read_range(io, 10_i64, 6)
+    String.new(rng).should eq("abcdef")
+    rng.to_unsafe.should eq(io.to_slice.to_unsafe + 10)
+    Arrow::File::IOUtils.read_range(io, 10_i64, 0).should be_empty
+
+    expect_raises(IO::EOFError) { Arrow::File::IOUtils.read_range(io, 32_i64, 10) }
+    expect_raises(ArgumentError) { Arrow::File::IOUtils.read_range(io, -1_i64, 4) }
+    expect_raises(ArgumentError) { Arrow::File::IOUtils.read_range(io, 0_i64, -1) }
+    expect_raises(ArgumentError) { Arrow::File::IOUtils.read_tail(io, -1) }
+  end
+
+  it "supports io_size, read_tail, and read_range (with reusable buffer) on ::File and generic IO" do
+    tmp = ::File.tempfile("arrow_file_io_utils") do |f|
+      f.write(payload)
+    end
+    begin
+      ::File.open(tmp.path, "rb") do |f|
+        f.seek(3, IO::Seek::Set)
+        Arrow::File::IOUtils.io_size(f).should eq(payload.size.to_i64)
+        f.pos.should eq(3)
+
+        tail, tail_off, total = Arrow::File::IOUtils.read_tail(f, 8)
+        total.should eq(payload.size.to_i64)
+        tail_off.should eq((payload.size - 8).to_i64)
+        String.new(tail).should eq("stuvwxyz")
+
+        # Reusable buffer large enough -> reused in-place
+        reusable = Bytes.new(16)
+        r1 = Arrow::File::IOUtils.read_range(f, 4_i64, 6, reusable)
+        String.new(r1).should eq("456789")
+        r1.to_unsafe.should eq(reusable.to_unsafe)
+
+        # Reusable buffer too small -> fresh allocation
+        small_buf = Bytes.new(2)
+        r2 = Arrow::File::IOUtils.read_range(f, 10_i64, 5, small_buf)
+        String.new(r2).should eq("abcde")
+        r2.to_unsafe.should_not eq(small_buf.to_unsafe)
+
+        # Out-of-bounds read raises IO::EOFError
+        expect_raises(IO::EOFError) { Arrow::File::IOUtils.read_range(f, 34_i64, 10) }
+      end
+    ensure
+      tmp.delete
+    end
+
+    # Generic seekable IO fallback restores original pos in io_size
+    mem = IO::Memory.new(payload, writable: false)
+    mem.pos = 7
+    generic = GenericSeekableIO.new(mem)
+    Arrow::File::IOUtils.io_size(generic).should eq(payload.size.to_i64)
+    generic.pos.should eq(7_i64)
+
+    g_tail, g_off, g_total = Arrow::File::IOUtils.read_tail(generic, 5)
+    g_total.should eq(payload.size.to_i64)
+    g_off.should eq((payload.size - 5).to_i64)
+    String.new(g_tail).should eq("vwxyz")
+
+    g_rng = Arrow::File::IOUtils.read_range(generic, 0_i64, 4)
+    String.new(g_rng).should eq("0123")
   end
 end
 
