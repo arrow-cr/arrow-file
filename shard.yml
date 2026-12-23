@@ -1,0 +1,24 @@
+name: arrow-file
+version: 0.1.0
+
+authors:
+  - Stephen Belanger
+
+description: |
+  Uniform zero-overhead columnar file format interfaces (`Arrow::File::Metadata`,
+  `Arrow::File::ReadOptions`, `Arrow::File::Format`, `Arrow::File::Registry`)
+  and `Arrow::EmptyBatchStream` for Crystal Arrow formats.
+
+dependencies:
+  arrow-array:
+    github: arrow-cr/arrow-array
+    branch: main
+  arrow-predicate:
+    github: arrow-cr/arrow-predicate
+    branch: main
+  arrow-stats:
+    github: arrow-cr/arrow-stats
+    branch: main
+
+crystal: '>= 1.22.0'
+license: MIT

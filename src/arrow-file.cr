@@ -1,0 +1,10 @@
+require "sync"
+require "arrow-array"
+require "arrow-predicate"
+require "arrow-stats"
+
+require "./arrow/empty_batch_stream"
+require "./arrow/file/metadata"
+require "./arrow/file/read_options"
+require "./arrow/file/format"
+require "./arrow/file/registry"
