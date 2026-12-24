@@ -1,6 +1,5 @@
 name: arrow-file
-version: 0.1.0
-
+version: 1.0.0
 authors:
   - Stephen Belanger
 
@@ -19,6 +18,10 @@ dependencies:
   arrow-stats:
     github: arrow-cr/arrow-stats
     branch: main
+
+homepage: https://github.com/arrow-cr/arrow-file
+repository: https://github.com/arrow-cr/arrow-file
+documentation: https://arrow-cr.github.io/arrow-file
 
 crystal: '>= 1.22.0'
 license: MIT
