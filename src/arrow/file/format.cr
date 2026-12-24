@@ -2,16 +2,33 @@ module Arrow
   module File
     # Uniform columnar file format interface implemented by Parquet, Avro, ORC,
     # Vortex, and IPC readers/writers.
+    #
+    # ```
+    # registry = Arrow::File::Registry.new
+    # # After registering a concrete Format implementation:
+    # if fmt = registry.for_path?("s3://bucket/orders.parquet")
+    #   opts = Arrow::File::ReadOptions.new(limit: 100_i64)
+    #   batches = ::File.open("orders.parquet", "rb") { |io| fmt.read_all(io, opts) }
+    #   batches.each(&.release)
+    # end
+    # ```
     module Format
+      # Canonical lowercase format identifier (e.g. `"parquet"`, `"vortex"`, `"orc"`).
       abstract def name : String
+      # File extensions associated with this format (e.g. `["parquet", "pq"]`).
       abstract def file_extensions : Array(String)
+      # Parses file footer/header metadata without decoding row payloads.
       abstract def read_metadata(io : IO) : Metadata
+      # Opens a streaming `Arrow::BatchStream` reading from `io` with `options`.
       abstract def open_stream(io : IO, options : ReadOptions) : Arrow::BatchStream
 
+      # Opens a streaming `Arrow::BatchStream` using default `ReadOptions`.
       def open_stream(io : IO) : Arrow::BatchStream
         open_stream(io, ReadOptions.new)
       end
 
+      # Reads and collects all batches from `io` using `options`.
+      # Caller owns the returned batches and must `#release` each one.
       def read_all(io : IO, options : ReadOptions = ReadOptions.new) : Array(Arrow::RecordBatch)
         stream = open_stream(io, options)
         begin
@@ -53,6 +70,7 @@ module Arrow
         nil
       end
 
+      # Serializes `batches` conforming to `schema` into `io`.
       abstract def write_batches(io : IO, schema : Arrow::Schema, batches : Array(Arrow::RecordBatch)) : Nil
 
       # Drains `stream`, writes all batches to `io`, deterministically releases

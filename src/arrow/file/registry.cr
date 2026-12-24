@@ -2,11 +2,17 @@ module Arrow
   module File
     # Thread-safe registry mapping canonical format names and file extensions
     # to `Arrow::File::Format` implementations.
+    #
+    # ```
+    # registry = Arrow::File::Registry.new
+    # registry.names # => [] of String
+    # ```
     class Registry
       @lock = Sync::RWLock.new
       @by_name = Hash(String, Format).new
       @by_ext = Hash(String, Format).new
 
+      # Registers `format` under its lowercase `#name` and all normalized `#file_extensions`.
       def register(format : Format) : self
         key = format.name.downcase
         @lock.write do
@@ -19,17 +25,21 @@ module Arrow
         self
       end
 
+      # Looks up a registered `Format` by case-insensitive canonical name, or returns `nil`.
       def for_name?(name : String) : Format?
         key = name.downcase
         @lock.read { @by_name[key]? }
       end
 
+      # Looks up a registered `Format` from a file path or URI by inspecting its
+      # filename extension (ignoring query strings and URL fragments).
       def for_path?(path : String) : Format?
         ext = extract_ext(path)
         return nil if ext.empty?
         @lock.read { @by_ext[ext]? }
       end
 
+      # Returns a sorted list of all registered canonical format names.
       def names : Array(String)
         @lock.read { @by_name.keys.sort! }
       end

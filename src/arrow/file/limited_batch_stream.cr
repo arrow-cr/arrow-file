@@ -4,6 +4,14 @@ module Arrow
     # cancellation, exact row limits (via zero-copy `RecordBatch#slice`),
     # optional `Arrow::Stats::ReadMetrics` row accounting, and guaranteed
     # `#close` forwarding to the inner stream.
+    #
+    # ```
+    # pool = Arrow::MemoryPool.new
+    # schema = Arrow::Schema.new([Arrow::Field.new("id", Arrow::DataType.int64, nullable: false)])
+    # batch = Arrow::RecordBatch.new(schema, [Arrow::Int64Array.from_values([1_i64, 2_i64, 3_i64], pool: pool)] of Arrow::ColumnArray)
+    # stream = Arrow::File::LimitedBatchStream.new(Arrow::SingleBatchStream.new(schema, batch), limit: 2_i64)
+    # stream.with_batches { |c| c.sum(&.row_count) } # => 2
+    # ```
     class LimitedBatchStream
       include Arrow::BatchStream
 

@@ -2,6 +2,14 @@ module Arrow
   module File
     # Zero-copy-friendly random-access IO helpers shared across columnar file
     # readers (Parquet, ORC, Vortex, IPC, Avro).
+    #
+    # ```
+    # io = IO::Memory.new("PAR1payloadPAR1")
+    # Arrow::File::IOUtils.io_size(io) # => 15_i64
+    # tail, off, _ = Arrow::File::IOUtils.read_tail(io, 4)
+    # String.new(tail)                                          # => "PAR1"
+    # String.new(Arrow::File::IOUtils.read_range(io, 4_i64, 7)) # => "payload"
+    # ```
     module IOUtils
       extend self
 
