@@ -1,4 +1,7 @@
 module Arrow
+  # Uniform columnar file-format interfaces (`Format`, `Metadata`, `ReadOptions`,
+  # `Registry`, and `LimitedBatchStream`) shared by Parquet, Avro, ORC, Vortex,
+  # and Arrow IPC readers/writers.
   module File
     # Uniform columnar file format interface implemented by Parquet, Avro, ORC,
     # Vortex, and IPC readers/writers.

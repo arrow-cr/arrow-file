@@ -27,6 +27,8 @@ module Arrow
       # Optional atomic telemetry sink recording files/chunks pruned and rows read.
       getter metrics : Arrow::Stats::ReadMetrics?
 
+      # Creates a new `ReadOptions` configuring optional `projection`, `predicates`,
+      # `limit`, `pool`, `cancellation`, and `metrics`.
       def initialize(
         @projection : Array(Int32)? = nil,
         @predicates : Array(Arrow::Predicate) = [] of Arrow::Predicate,

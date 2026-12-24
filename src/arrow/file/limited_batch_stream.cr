@@ -22,6 +22,8 @@ module Arrow
       @emitted : Int64 = 0_i64
       @closed : Bool = false
 
+      # Wraps `inner` with an optional row `limit`, cooperative `cancellation`
+      # token, and `metrics` sink.
       def initialize(
         @inner : Arrow::BatchStream,
         @limit : Int64? = nil,
