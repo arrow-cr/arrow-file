@@ -11,13 +11,13 @@ description: |
 dependencies:
   arrow-array:
     github: arrow-cr/arrow-array
-    branch: main
+    version: ~> 1.0.0
   arrow-predicate:
     github: arrow-cr/arrow-predicate
-    branch: main
+    version: ~> 1.0.0
   arrow-stats:
     github: arrow-cr/arrow-stats
-    branch: main
+    version: ~> 1.0.0
 
 homepage: https://github.com/arrow-cr/arrow-file
 repository: https://github.com/arrow-cr/arrow-file
