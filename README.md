@@ -60,6 +60,7 @@ pool.trim_cache
 crystal tool format --check src spec
 crystal spec
 crystal spec -Dexecution_context
+crystal spec --release -Darrow_gc_stress # finds buffers used after they were garbage-collected
 ```
 
 ## License

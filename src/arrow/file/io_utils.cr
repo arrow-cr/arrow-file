@@ -67,7 +67,8 @@ module Arrow
       #
       # For `IO::Memory`, returns a zero-copy sub-slice into the backing buffer.
       # For generic `IO`s, seeks to `offset` and calls `read_fully`, reusing
-      # `buf[0, length]` when `buf` is provided and large enough.
+      # `buf[0, length]` when `buf` is provided and large enough. Raises `IO::EOFError`, before
+      # it allocates much, if `io` ends earlier.
       def read_range(io : IO, offset : Int64, length : Int32, buf : Bytes? = nil) : Bytes
         if offset < 0_i64
           raise ArgumentError.new("offset must be non-negative, got #{offset}")
@@ -79,14 +80,12 @@ module Arrow
 
         if io.is_a?(IO::Memory)
           slice = io.to_slice
-          if offset + length.to_i64 > slice.size.to_i64
-            raise IO::EOFError.new(
-              "Unexpected EOF reading #{length} bytes at offset #{offset} (size #{slice.size})"
-            )
-          end
+          check_range(offset, length, slice.size.to_i64)
           return slice[offset.to_i32, length]
         end
 
+        # A corrupt length must not allocate far more than there is to read.
+        check_range(offset, length, io_size(io)) if length > MAX_UNCHECKED_LENGTH
         target = if b = buf
                    b.size >= length ? b[0, length] : Bytes.new(length)
                  else
@@ -95,6 +94,13 @@ module Arrow
         io.seek(offset, IO::Seek::Set)
         io.read_fully(target)
         target
+      end
+
+      private MAX_UNCHECKED_LENGTH = 1 << 20
+
+      private def check_range(offset : Int64, length : Int32, size : Int64) : Nil
+        return if offset <= size - length
+        raise IO::EOFError.new("Unexpected EOF reading #{length} bytes at offset #{offset} (size #{size})")
       end
     end
   end

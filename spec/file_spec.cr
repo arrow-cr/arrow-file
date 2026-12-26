@@ -153,6 +153,50 @@ private class TrackingBatchStream
   end
 end
 
+# Makes batches of 7 rows forever, letting other fibers run meanwhile.
+# Has one batch, which arrives only when told to.
+private class SlowBatchStream
+  include Arrow::BatchStream
+
+  getter schema : Arrow::Schema
+  getter pulled = Channel(Nil).new
+  getter deliver = Channel(Nil).new
+  getter closed = 0
+
+  def initialize(@schema, @pool : Arrow::MemoryPool)
+    @started = false
+  end
+
+  def next_batch : Arrow::RecordBatch?
+    return nil if @started
+    @started = true
+    @pulled.send(nil)
+    @deliver.receive
+    Arrow::RecordBatch.new(@schema, [Arrow::Int64Array.from_values([1_i64, 2_i64, 3_i64], pool: @pool)] of Arrow::ColumnArray)
+  end
+
+  def close : Nil
+    @closed += 1
+  end
+end
+
+private class EndlessStream
+  include Arrow::BatchStream
+
+  getter schema : Arrow::Schema
+
+  def initialize(@schema : Arrow::Schema, @pool : Arrow::MemoryPool)
+  end
+
+  def next_batch : Arrow::RecordBatch?
+    Fiber.yield
+    Arrow::RecordBatch.new(@schema, [Arrow::Int64Array.from_values(Array.new(7, 1_i64), pool: @pool)] of Arrow::ColumnArray)
+  end
+
+  def close : Nil
+  end
+end
+
 private class GenericSeekableIO < IO
   def initialize(@inner : IO::Memory)
   end
@@ -408,6 +452,65 @@ describe Arrow::File::LimitedBatchStream do
       end
     end
   end
+
+  it "holds its limit when several callers pull at once" do
+    with_checked_pool do |pool|
+      schema = Arrow::Schema.new([Arrow::Field.new("id", Arrow::DataType.int64)])
+      inner = Arrow::File::LimitedBatchStream.new(EndlessStream.new(schema, pool), limit: 1000_i64)
+      stream = Arrow::File::LimitedBatchStream.new(inner, limit: 50_i64)
+      totals = Channel(Int64).new
+      {% if flag?(:execution_context) %}
+        context = Fiber::ExecutionContext::Parallel.new("limit", 8)
+      {% end %}
+      8.times do
+        pull = -> do
+          rows = 0_i64
+          while batch = stream.next_batch
+            rows += batch.row_count
+            batch.release
+          end
+          totals.send(rows)
+        end
+        {% if flag?(:execution_context) %}
+          context.spawn { pull.call }
+        {% else %}
+          spawn { pull.call }
+        {% end %}
+      end
+      Array.new(8) { totals.receive }.sum.should eq(50)
+    end
+  end
+
+  it "keeps a batch pulled before another caller finds the end" do
+    with_checked_pool do |pool|
+      schema = Arrow::Schema.new([Arrow::Field.new("id", Arrow::DataType.int64)])
+      inner = SlowBatchStream.new(schema, pool)
+      stream = Arrow::File::LimitedBatchStream.new(inner)
+      rows = Channel(Int32).new
+      spawn do
+        batch = stream.next_batch
+        rows.send(batch ? batch.row_count : -1)
+        batch.try(&.release)
+      end
+      inner.pulled.receive
+      2.times { stream.next_batch.should be_nil }
+      inner.closed.should eq(1)
+      inner.deliver.send(nil)
+      rows.receive.should eq(3)
+      stream.close
+      inner.closed.should eq(1)
+
+      # `#close` abandons it.
+      inner = SlowBatchStream.new(schema, pool)
+      stream = Arrow::File::LimitedBatchStream.new(inner)
+      spawn { rows.send(stream.next_batch.try(&.row_count) || -1) }
+      inner.pulled.receive
+      stream.close
+      inner.deliver.send(nil)
+      rows.receive.should eq(-1)
+      inner.closed.should eq(1)
+    end
+  end
 end
 
 describe Arrow::File::IOUtils do
@@ -458,6 +561,12 @@ describe Arrow::File::IOUtils do
     expect_raises(ArgumentError) { Arrow::File::IOUtils.read_tail(io, -1) }
   end
 
+  it "reports a range that ends past Int64::MAX as end of file" do
+    io = IO::Memory.new("PAR1".to_slice)
+    expect_raises(IO::EOFError) { Arrow::File::IOUtils.read_range(io, Int64::MAX, 8) }
+    expect_raises(IO::EOFError) { Arrow::File::IOUtils.read_range(io, Int64::MAX - 3, 4) }
+  end
+
   it "supports io_size, read_tail, and read_range (with reusable buffer) on ::File and generic IO" do
     tmp = ::File.tempfile("arrow_file_io_utils") do |f|
       f.write(payload)
@@ -506,6 +615,11 @@ describe Arrow::File::IOUtils do
 
     g_rng = Arrow::File::IOUtils.read_range(generic, 0_i64, 4)
     String.new(g_rng).should eq("0123")
+
+    # A length from a corrupt file is refused before that much memory is taken.
+    before = GC.stats.total_bytes
+    expect_raises(IO::EOFError) { Arrow::File::IOUtils.read_range(generic, 4_i64, Int32::MAX) }
+    (GC.stats.total_bytes - before).should be < 1_000_000
   end
 end
 
@@ -531,6 +645,8 @@ describe Arrow::File::Registry do
     reg.for_path?("/dir.v1/noext").should be_nil
     reg.for_path?("/data/trailing.").should be_nil
     reg.for_path?("").should be_nil
+    reg.for_path?("/data/part#1.parquet").should eq(pq)
+    reg.for_path?("/data/what?.v2#3.orc").should eq(orc)
 
     # Concurrent read/write safety
     done = Channel(Nil).new(8)

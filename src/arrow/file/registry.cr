@@ -32,11 +32,12 @@ module Arrow
       end
 
       # Looks up a registered `Format` from a file path or URI by inspecting its
-      # filename extension (ignoring query strings and URL fragments).
+      # filename extension, ignoring query strings and URL fragments. If that leaves no known
+      # extension, `?` and `#` are taken as parts of the name, as in `part#1.parquet`.
       def for_path?(path : String) : Format?
-        ext = extract_ext(path)
-        return nil if ext.empty?
-        @lock.read { @by_ext[ext]? }
+        extension = extract_ext(without_query(path))
+        whole = extract_ext(path)
+        @lock.read { @by_ext[extension]? || @by_ext[whole]? }
       end
 
       # Returns a sorted list of all registered canonical format names.
@@ -49,8 +50,8 @@ module Arrow
         trimmed.downcase
       end
 
-      private def extract_ext(path : String) : String
-        # Strip query string or fragment (e.g. object-store URIs)
+      # Strips a query string or fragment (e.g. of object-store URIs).
+      private def without_query(path : String) : String
         clean = path
         if q = clean.index('?')
           clean = clean[0, q]
@@ -58,7 +59,10 @@ module Arrow
         if f = clean.index('#')
           clean = clean[0, f]
         end
+        clean
+      end
 
+      private def extract_ext(clean : String) : String
         # Inspect only the filename component after the last path separator
         slash = clean.rindex('/')
         bslash = clean.rindex('\\')
