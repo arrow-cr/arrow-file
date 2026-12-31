@@ -41,6 +41,35 @@ module Arrow
         end
       end
 
+      # Scoped block form of `#read_all`: reads all batches from `io`, yields them to
+      # the block, and deterministically releases every batch in an `ensure` block.
+      def read_all(io : IO, options : ReadOptions = ReadOptions.new, & : Array(Arrow::RecordBatch) -> U) : U forall U
+        batches = read_all(io, options)
+        begin
+          yield batches
+        ensure
+          batches.each(&.release)
+        end
+      end
+
+      # Opens a scoped `Arrow::BatchCursor` (`Iterator(Arrow::LeasedBatch)`) over `io`.
+      # Each batch is automatically released back to its `MemoryPool` before the next
+      # batch is pulled, and the stream is always closed when the block exits.
+      def with_batches(io : IO, options : ReadOptions = ReadOptions.new, & : Arrow::BatchCursor -> U) : U forall U
+        open_stream(io, options).with_batches do |cursor|
+          yield cursor
+        end
+      end
+
+      # Lazily streams batches from `io` as scoped `Arrow::LeasedBatch`es, releasing
+      # each batch back to its `MemoryPool` before pulling the next and closing the
+      # stream on exit (normal, `break`, or exception).
+      def each_batch(io : IO, options : ReadOptions = ReadOptions.new, & : Arrow::LeasedBatch ->) : Nil
+        with_batches(io, options) do |cursor|
+          cursor.each { |lease| yield lease }
+        end
+      end
+
       # Shared preflight check for `open_stream` implementations:
       # - Records `metrics.record_files_total`
       # - Returns `Arrow::EmptyBatchStream` (with projected schema) if cancelled
